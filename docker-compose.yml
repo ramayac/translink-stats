@@ -1,0 +1,13 @@
+services:
+  translink-stats:
+    image: ghcr.io/ramayac/translink-stats:latest
+    container_name: translink-stats
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "8080:8080"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 16m
