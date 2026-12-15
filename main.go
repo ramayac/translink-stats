@@ -24,10 +24,13 @@ var (
 	date    = "unknown"
 )
 
+const defaultCacheTTL = 2 * time.Minute
+
 type config struct {
 	APIKey       string
 	Stops        []StopConfig
 	PollInterval time.Duration
+	CacheTTL     time.Duration
 	Port         string
 }
 
@@ -69,6 +72,7 @@ func loadConfig(getenv func(string) string) (config, error) {
 		APIKey:       strings.TrimSpace(getenv("TRANSLINK_API_KEY")),
 		Port:         strings.TrimSpace(getenv("PORT")),
 		PollInterval: 30 * time.Second,
+		CacheTTL:     defaultCacheTTL,
 	}
 	if cfg.APIKey == "" {
 		return cfg, fmt.Errorf("TRANSLINK_API_KEY is required")
@@ -90,6 +94,13 @@ func loadConfig(getenv func(string) string) (config, error) {
 		}
 		cfg.PollInterval = d
 	}
+	if rawTTL := strings.TrimSpace(getenv("CACHE_TTL")); rawTTL != "" {
+		d, err := time.ParseDuration(rawTTL)
+		if err != nil || d <= 0 {
+			return cfg, fmt.Errorf("invalid CACHE_TTL %q (must be a positive duration such as 2m)", rawTTL)
+		}
+		cfg.CacheTTL = d
+	}
 	return cfg, nil
 }
 
@@ -100,36 +111,72 @@ type feedFetcher interface {
 type departureCache struct {
 	fetcher feedFetcher
 	stops   []StopConfig
+	ttl     time.Duration
 	now     func() time.Time
 
-	mu      sync.RWMutex
-	data    map[string]string
-	payload []byte
+	mu          sync.RWMutex
+	data        map[string]string
+	payload     []byte
+	lastSuccess time.Time
 }
 
-func newDepartureCache(fetcher feedFetcher, stops []StopConfig) *departureCache {
-	initial := make(map[string]string, len(stops)*2+2)
+func defaultDeparturesMap(stops []StopConfig, status, updatedAt string) map[string]string {
+	m := make(map[string]string, len(stops)*2+2)
 	for _, s := range stops {
-		initial[s.Name] = "--"
-		initial[s.Name+"_2"] = "--"
+		m[s.Name] = "--"
+		m[s.Name+"_2"] = "--"
 	}
-	initial["updated_at"] = ""
-	initial["status"] = "ok"
+	m["updated_at"] = updatedAt
+	m["status"] = status
+	return m
+}
+
+func newDepartureCache(fetcher feedFetcher, stops []StopConfig, ttl time.Duration) *departureCache {
+	if ttl <= 0 {
+		ttl = defaultCacheTTL
+	}
+	initial := defaultDeparturesMap(stops, "ok", "")
 
 	raw, _ := json.Marshal(initial)
 	return &departureCache{
 		fetcher: fetcher,
 		stops:   stops,
+		ttl:     ttl,
 		now:     time.Now,
 		data:    initial,
 		payload: raw,
 	}
 }
 
+func (c *departureCache) isExpiredLocked(now time.Time) bool {
+	return !c.lastSuccess.IsZero() && now.Sub(c.lastSuccess) > c.ttl
+}
+
 func (c *departureCache) payloadBytes() []byte {
+	now := c.now()
+
 	c.mu.RLock()
-	defer c.mu.RUnlock()
+	expired := c.isExpiredLocked(now)
+	payload := c.payload
+	c.mu.RUnlock()
+
+	if !expired {
+		return payload
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.isExpiredLocked(c.now()) {
+		c.expireLocked()
+	}
 	return c.payload
+}
+
+func (c *departureCache) expireLocked() {
+	c.data = defaultDeparturesMap(c.stops, "error", c.data["updated_at"])
+	if raw, err := json.Marshal(c.data); err == nil {
+		c.payload = raw
+	}
 }
 
 func (c *departureCache) pollOnce(ctx context.Context) {
@@ -143,7 +190,8 @@ func (c *departureCache) pollOnce(ctx context.Context) {
 		return
 	}
 
-	next := ExtractDepartures(feed, c.stops, c.now())
+	now := c.now()
+	next := ExtractDepartures(feed, c.stops, now)
 	raw, err := json.Marshal(next)
 	if err != nil {
 		log.Printf("marshal error: %v", err)
@@ -154,12 +202,18 @@ func (c *departureCache) pollOnce(ctx context.Context) {
 	c.mu.Lock()
 	c.data = next
 	c.payload = raw
+	c.lastSuccess = now
 	c.mu.Unlock()
 }
 
 func (c *departureCache) markError() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	if c.lastSuccess.IsZero() || c.isExpiredLocked(c.now()) {
+		c.expireLocked()
+		return
+	}
 	c.data["status"] = "error"
 	if raw, err := json.Marshal(c.data); err == nil {
 		c.payload = raw
@@ -205,7 +259,7 @@ func main() {
 	}
 
 	client := NewClient(cfg.APIKey)
-	cache := newDepartureCache(client, cfg.Stops)
+	cache := newDepartureCache(client, cfg.Stops, cfg.CacheTTL)
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,
@@ -221,7 +275,7 @@ func main() {
 	go cache.startPolling(ctx, cfg.PollInterval)
 
 	go func() {
-		log.Printf("translink-stats %s listening on :%s (stops=%d, poll_interval=%s)", version, cfg.Port, len(cfg.Stops), cfg.PollInterval)
+		log.Printf("translink-stats version=%s commit=%s listening on :%s (stops=%d, poll_interval=%s, cache_ttl=%s)", version, commit, cfg.Port, len(cfg.Stops), cfg.PollInterval, cfg.CacheTTL)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("server error: %v", err)
 		}

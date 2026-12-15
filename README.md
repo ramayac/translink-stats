@@ -9,6 +9,7 @@ Small Go service that polls TransLink's GTFS-RT V3 Protobuf feed and exposes `/d
 | `TRANSLINK_API_KEY` | Yes | — | TransLink GTFS-RT V3 API key. |
 | `STOPS` | Yes | — | Comma-separated `friendly_name:stop_id` pairs (for example, `bus_stop_a:11111,train_station_a:22222`). |
 | `POLL_INTERVAL` | No | `30s` | Background poll interval (Go duration format). |
+| `CACHE_TTL` | No | `2m` | Max age of cached departures before resetting to `--` on errors/expiry. |
 | `PORT` | No | `8080` | HTTP listen port. |
 
 ## Finding GTFS `stop_id` Values

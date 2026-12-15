@@ -252,17 +252,21 @@ func TestLoadConfig(t *testing.T) {
 		if cfg.PollInterval != 30*time.Second {
 			t.Errorf("PollInterval = %s, want 30s", cfg.PollInterval)
 		}
+		if cfg.CacheTTL != 2*time.Minute {
+			t.Errorf("CacheTTL = %s, want 2m", cfg.CacheTTL)
+		}
 		if len(cfg.Stops) != 2 {
 			t.Errorf("len(Stops) = %d, want 2", len(cfg.Stops))
 		}
 	})
 
-	t.Run("custom port and poll interval", func(t *testing.T) {
+	t.Run("custom port, poll interval, and cache ttl", func(t *testing.T) {
 		env := map[string]string{
 			"TRANSLINK_API_KEY": "secret-key",
 			"STOPS":             "bus:11111",
 			"PORT":              "9090",
 			"POLL_INTERVAL":     "45s",
+			"CACHE_TTL":         "3m",
 		}
 		cfg, err := loadConfig(func(k string) string { return env[k] })
 		if err != nil {
@@ -273,6 +277,9 @@ func TestLoadConfig(t *testing.T) {
 		}
 		if cfg.PollInterval != 45*time.Second {
 			t.Errorf("PollInterval = %s, want 45s", cfg.PollInterval)
+		}
+		if cfg.CacheTTL != 3*time.Minute {
+			t.Errorf("CacheTTL = %s, want 3m", cfg.CacheTTL)
 		}
 	})
 
@@ -291,6 +298,17 @@ func TestLoadConfig(t *testing.T) {
 		}
 		if _, err := loadConfig(func(k string) string { return env[k] }); err == nil {
 			t.Fatal("expected error for non-positive POLL_INTERVAL")
+		}
+	})
+
+	t.Run("invalid cache ttl", func(t *testing.T) {
+		env := map[string]string{
+			"TRANSLINK_API_KEY": "secret-key",
+			"STOPS":             "bus:11111",
+			"CACHE_TTL":         "0s",
+		}
+		if _, err := loadConfig(func(k string) string { return env[k] }); err == nil {
+			t.Fatal("expected error for non-positive CACHE_TTL")
 		}
 	})
 }
@@ -393,7 +411,7 @@ func (m *mockFetcher) FetchFeed(_ context.Context) (*gtfs.FeedMessage, error) {
 }
 
 func TestHTTPHandlersAndCache(t *testing.T) {
-	now := time.Unix(1700000000, 0).UTC()
+	currentTime := time.Unix(1700000000, 0).UTC()
 	stops := []StopConfig{{Name: "bus_stop_a", StopID: "11111"}}
 	fetcher := &mockFetcher{
 		feed: &gtfs.FeedMessage{
@@ -404,7 +422,7 @@ func TestHTTPHandlersAndCache(t *testing.T) {
 						StopTimeUpdate: []*gtfs.TripUpdate_StopTimeUpdate{
 							{
 								StopId:    strPtr("11111"),
-								Departure: &gtfs.TripUpdate_StopTimeEvent{Time: int64Ptr(now.Unix() + 6*60)},
+								Departure: &gtfs.TripUpdate_StopTimeEvent{Time: int64Ptr(currentTime.Unix() + 6*60)},
 							},
 						},
 					},
@@ -413,8 +431,8 @@ func TestHTTPHandlersAndCache(t *testing.T) {
 		},
 	}
 
-	cache := newDepartureCache(fetcher, stops)
-	cache.now = func() time.Time { return now }
+	cache := newDepartureCache(fetcher, stops, 2*time.Minute)
+	cache.now = func() time.Time { return currentTime }
 	handler := newHandler(cache)
 
 	// /health
@@ -446,10 +464,11 @@ func TestHTTPHandlersAndCache(t *testing.T) {
 		t.Fatalf("unexpected departures payload: %v", got)
 	}
 
-	// /departures after failed poll keeps last values and sets status=error
+	// /departures after failed poll within 2m TTL keeps last values and sets status=error
 	fetcher.mu.Lock()
 	fetcher.err = errors.New("upstream down")
 	fetcher.mu.Unlock()
+	currentTime = currentTime.Add(90 * time.Second)
 
 	cache.pollOnce(context.Background())
 	rec = httptest.NewRecorder()
@@ -462,6 +481,36 @@ func TestHTTPHandlersAndCache(t *testing.T) {
 		t.Fatalf("unmarshal error response: %v", err)
 	}
 	if got["status"] != "error" || got["bus_stop_a"] != "6 min" {
-		t.Fatalf("expected status=error with preserved departures, got %v", got)
+		t.Fatalf("expected status=error with preserved departures within TTL, got %v", got)
+	}
+
+	// /departures after failed poll past 2m TTL resets values to "--"
+	currentTime = currentTime.Add(31 * time.Second) // 121s since lastSuccess
+	cache.pollOnce(context.Background())
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/departures", nil))
+	got = nil
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal expired response: %v", err)
+	}
+	if got["status"] != "error" || got["bus_stop_a"] != "--" || got["bus_stop_a_2"] != "--" {
+		t.Fatalf("expected status=error with -- after TTL expiry, got %v", got)
+	}
+
+	// Poll succeeds again, then TTL expires on read before next poll
+	fetcher.mu.Lock()
+	fetcher.err = nil
+	fetcher.mu.Unlock()
+	cache.pollOnce(context.Background())
+
+	currentTime = currentTime.Add(2*time.Minute + time.Second)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/departures", nil))
+	got = nil
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal read-expired response: %v", err)
+	}
+	if got["status"] != "error" || got["bus_stop_a"] != "--" {
+		t.Fatalf("expected -- when reading past TTL, got %v", got)
 	}
 }

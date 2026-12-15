@@ -27,6 +27,7 @@ Keep this repository simple:
 - `TRANSLINK_API_KEY` (required) — TransLink GTFS-RT V3 API key. Never hardcode or log this value.
 - `STOPS` (required) — Comma-separated `friendly_name:stop_id` pairs.
 - `POLL_INTERVAL` (optional, default `30s`) — Positive Go duration string.
+- `CACHE_TTL` (optional, default `2m`) — Positive Go duration string; cached departures expire to `"--"` once older than `CACHE_TTL`.
 - `PORT` (optional, default `8080`) — HTTP listen port.
 
 ## Governance & CI
